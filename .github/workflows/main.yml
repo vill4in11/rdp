@@ -1,0 +1,260 @@
+
+name: NetBird RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-2022
+    timeout-minutes: 360
+
+    steps:
+
+      # 1. Configure Windows RDP
+      - name: Configure RDP
+        shell: powershell
+        run: |
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name 'fDenyTSConnections' -Value 0
+
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name 'UserAuthentication' -Value 1
+
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name 'SecurityLayer' -Value 2
+
+      # 2. Create RDP Administrator User
+      - name: Create RDP User
+        shell: powershell
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw "RDP_PASSWORD secret missing"
+          }
+
+          $password = ConvertTo-SecureString `
+            $env:RDP_PASSWORD -AsPlainText -Force
+
+          $user = Get-LocalUser -Name "RDP" `
+            -ErrorAction SilentlyContinue
+
+          if ($user) {
+            Set-LocalUser -Name "RDP" -Password $password
+          } else {
+            New-LocalUser -Name "RDP" `
+              -Password $password `
+              -AccountNeverExpires
+          }
+
+          Add-LocalGroupMember `
+            -Group "Remote Desktop Users" `
+            -Member "RDP" `
+            -ErrorAction SilentlyContinue
+
+          Add-LocalGroupMember `
+            -Group "Administrators" `
+            -Member "RDP" `
+            -ErrorAction SilentlyContinue
+
+          Write-Host "RDP user ready"
+
+      # 3. Install NetBird
+      - name: Install NetBird
+        shell: powershell
+        run: |
+          $url = "https://pkgs.netbird.io/windows/msi/x64"
+          $installer = "$env:TEMP\netbird.msi"
+
+          Invoke-WebRequest -Uri $url -OutFile $installer
+
+          $p = Start-Process msiexec.exe `
+            -ArgumentList "/i `"$installer`" /quiet /norestart" `
+            -Wait -PassThru
+
+          Remove-Item $installer -Force
+
+          if ($p.ExitCode -ne 0) {
+            throw "NetBird installation failed: $($p.ExitCode)"
+          }
+
+          Write-Host "NetBird installed"
+
+      # 4. Connect NetBird
+      - name: Connect NetBird
+        shell: powershell
+        env:
+          NETBIRD_SETUP_KEY: ${{ secrets.NETBIRD_SETUP_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:NETBIRD_SETUP_KEY)) {
+            throw "NETBIRD_SETUP_KEY missing"
+          }
+
+          $nb = "$env:ProgramFiles\NetBird\netbird.exe"
+
+          if (-not (Test-Path $nb)) {
+            throw "NetBird executable not found"
+          }
+
+          Start-Service -Name NetBird
+
+          & $nb up --setup-key $env:NETBIRD_SETUP_KEY
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "NetBird connection failed"
+          }
+
+          $ip = $null
+
+          for ($i = 0; $i -lt 45; $i++) {
+            $addr = Get-NetIPAddress `
+              -InterfaceAlias "wt0" `
+              -AddressFamily IPv4 `
+              -ErrorAction SilentlyContinue |
+              Where-Object {
+                $_.IPAddress -notlike "169.254.*"
+              } |
+              Select-Object -First 1
+
+            if ($addr) {
+              $ip = $addr.IPAddress
+              break
+            }
+
+            Start-Sleep -Seconds 2
+          }
+
+          if (-not $ip) {
+            throw "NetBird IP not assigned"
+          }
+
+          "NETBIRD_IP=$ip" >> $env:GITHUB_ENV
+
+          & $nb status
+
+          Write-Host "NetBird IP: $ip"
+
+      # 5. Configure Private Firewall
+      - name: Configure Private Firewall
+        shell: powershell
+        run: |
+          $adapter = Get-NetAdapter -Name "wt0" `
+            -ErrorAction SilentlyContinue
+
+          if (-not $adapter) {
+            throw "NetBird adapter not found"
+          }
+
+          # Remove previous custom rule
+          Get-NetFirewallRule `
+            -DisplayName "RDP-NetBird-Only" `
+            -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+
+          # Disable Windows built-in RDP firewall rules
+          Get-NetFirewallRule -ErrorAction SilentlyContinue |
+            Where-Object {
+              $_.DisplayGroup -like "*Remote Desktop*"
+            } |
+            Disable-NetFirewallRule
+
+          # Allow RDP only through NetBird
+          New-NetFirewallRule `
+            -DisplayName "RDP-NetBird-Only" `
+            -Direction Inbound `
+            -Protocol TCP `
+            -LocalPort 3389 `
+            -InterfaceAlias "wt0" `
+            -Action Allow `
+            -Profile Any
+
+          Set-Service -Name TermService -StartupType Manual
+          Start-Service -Name TermService
+
+          Write-Host "Private NetBird firewall configured"
+
+      # 6. Verify RDP
+      - name: Verify RDP
+        shell: powershell
+        run: |
+          Start-Sleep -Seconds 5
+
+          if ((Get-Service TermService).Status -ne "Running") {
+            throw "RDP service not running"
+          }
+
+          $listener = Get-NetTCPConnection `
+            -LocalPort 3389 `
+            -State Listen `
+            -ErrorAction SilentlyContinue
+
+          if (-not $listener) {
+            throw "RDP listener not found"
+          }
+
+          Write-Host "RDP READY"
+          Write-Host "NetBird IP: $env:NETBIRD_IP"
+          Write-Host "Username: RDP"
+
+      # 7. Maintain Connection
+      - name: Maintain Connection
+        shell: powershell
+        run: |
+          $nb = "$env:ProgramFiles\NetBird\netbird.exe"
+
+          Write-Host "======= NETBIRD RDP ======="
+          Write-Host "IP: $env:NETBIRD_IP"
+          Write-Host "Username: RDP"
+          Write-Host "Public port forwarding: Disabled"
+          Write-Host "Private RDP access: Enabled"
+          Write-Host "==========================="
+
+          while ($true) {
+
+            Write-Host "[$(Get-Date)] Checking RDP..."
+
+            # Check RDP service
+            $rdp = Get-Service TermService
+
+            if ($rdp.Status -ne "Running") {
+              Start-Service TermService
+            }
+
+            # Check NetBird service
+            $netbird = Get-Service NetBird
+
+            if ($netbird.Status -ne "Running") {
+              Start-Service NetBird
+              Start-Sleep -Seconds 10
+            }
+
+            # Check NetBird adapter
+            $adapter = Get-NetAdapter -Name "wt0" `
+              -ErrorAction SilentlyContinue
+
+            if (-not $adapter -or $adapter.Status -ne "Up") {
+              Write-Host "NetBird adapter unavailable"
+            }
+
+            # Check RDP listener
+            $listener = Get-NetTCPConnection `
+              -LocalPort 3389 `
+              -State Listen `
+              -ErrorAction SilentlyContinue
+
+            if (-not $listener) {
+              Write-Host "Restarting RDP service"
+              Restart-Service TermService -Force
+            }
+
+            # NetBird status
+            & $nb status
+
+            Write-Host "Monitor active"
+
+            Start-Sleep -Seconds 60
+          }
